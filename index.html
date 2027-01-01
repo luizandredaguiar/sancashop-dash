@@ -1300,17 +1300,69 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
       const totalFat2025 = comparableStores.reduce((s, r) => s + r.fat2025, 0);
       const varTotal = totalFat2025 > 0 ? ((totalFat2026 / totalFat2025) - 1) * 100 : 0;
 
-      const allYearsStores = storeRows.filter(s => HIST_YEARS.every(y => s.existsIn[y]) && s.fat2026 > 0);
-      const consolidatedChart = HIST_YEARS.map(year => {
-        // Full year: sum ALL months from HISTORICAL for stores present in all years
-        const total = allYearsStores.reduce((sum, s) => {
-          const hYear = HISTORICAL[s.name]?.[String(year)];
-          if (!hYear) return sum;
-          let fat = 0;
-          Object.values(hYear).forEach(md => { fat += md.valor || 0; });
-          return sum + fat;
-        }, 0);
-        return { ano: String(year), faturamento: total };
+      // ===== MESMAS LOJAS (ANO CONTRA ANO) =====
+      // Cada ano é comparado só com o anterior, com seu próprio grupo: lojas com venda
+      // (valor > 0) em TODOS os meses do período nos dois anos, sem o CD. Anos fechados:
+      // jan–dez (HISTORICAL). Ano atual: jan até o mesmo dia nos dois anos (DAILY_DATA).
+      // Como o grupo muda a cada par, barras de pares diferentes não são comparáveis.
+      const CD_STORES = new Set(['CD Sancashop', 'CD SancaShop']);
+      const pairMonthValue = (name, year, m) => {
+        if (year === CY) return DATA.stores[name]?.[CYS]?.[m]?.valor || 0;
+        return HISTORICAL[name]?.[String(year)]?.[String(m)]?.valor || 0;
+      };
+      const pairNames = [...new Set([...allHistStoreNames, ...stores2026])].filter(n => !CD_STORES.has(n));
+      // Agregação diária CY/PY até o mesmo dia (presença por mês + totais + mês parcial)
+      const pairDaily = (() => {
+        const DD = (window.DAILY_DATA?.days || {});
+        const cutoff = lastUpdate.substring(5); // MM-DD
+        const agg = {}; // nome canônico -> { cur, prev, curMonths:Set, prevMonths:Set, curByMonth:{}, prevByMonth:{} }
+        Object.entries(DD).forEach(([date, stores]) => {
+          const y = date.substring(0, 4), mmdd = date.substring(5);
+          const isCur = y === CYS && date <= lastUpdate;
+          const isPrev = y === PYS && mmdd <= cutoff;
+          if (!isCur && !isPrev) return;
+          const m = parseInt(date.substring(5, 7), 10);
+          Object.entries(stores || {}).forEach(([raw, v]) => {
+            const name = canonicalStoreName(raw);
+            if (CD_STORES.has(name) || CD_STORES.has(raw)) return;
+            const fat = Number(v?.fat) || 0;
+            if (!agg[name]) agg[name] = { cur: 0, prev: 0, curMonths: new Set(), prevMonths: new Set(), curByMonth: {}, prevByMonth: {} };
+            const a = agg[name];
+            if (isCur) { a.cur += fat; a.curByMonth[m] = (a.curByMonth[m] || 0) + fat; if (fat > 0) a.curMonths.add(m); }
+            else { a.prev += fat; a.prevByMonth[m] = (a.prevByMonth[m] || 0) + fat; if (fat > 0) a.prevMonths.add(m); }
+          });
+        });
+        return agg;
+      })();
+      const sameYearPairs = ALL_YEARS.slice(1).map(year => {
+        const prevYear = year - 1;
+        let stores, cur, prev;
+        if (year === CY) {
+          const months = []; for (let m = 1; m <= lastUpdateMonth; m++) months.push(m);
+          stores = pairNames.filter(n => {
+            const a = pairDaily[n];
+            return a && months.every(m => a.curMonths.has(m) && a.prevMonths.has(m));
+          });
+          cur = stores.reduce((t, n) => t + (pairDaily[n]?.cur || 0), 0);
+          prev = stores.reduce((t, n) => t + (pairDaily[n]?.prev || 0), 0);
+        } else {
+          const months = [1,2,3,4,5,6,7,8,9,10,11,12];
+          stores = pairNames.filter(n => months.every(m => pairMonthValue(n, year, m) > 0 && pairMonthValue(n, prevYear, m) > 0));
+          cur = stores.reduce((t, n) => t + months.reduce((u, m) => u + pairMonthValue(n, year, m), 0), 0);
+          prev = stores.reduce((t, n) => t + months.reduce((u, m) => u + pairMonthValue(n, prevYear, m), 0), 0);
+        }
+        return { year, prevYear, stores, count: stores.length, cur, prev,
+                 pct: prev > 0 ? (cur / prev - 1) * 100 : null,
+                 partial: year === CY && isPartial };
+      });
+      const latestPair = sameYearPairs[sameYearPairs.length - 1] || null;
+      const latestPairSet = new Set(latestPair ? latestPair.stores : []);
+      // Gráfico anual do filtro: um par de barras por comparação, espaçador entre pares
+      const samePairsChart = [];
+      sameYearPairs.forEach((pair, pi) => {
+        if (pi > 0) samePairsChart.push({ ano: ' '.repeat(pi), faturamento: 0, isSpacer: true });
+        samePairsChart.push({ ano: String(pair.prevYear), faturamento: pair.prev, pairYear: pair.year, pairCount: pair.count, isPairPrev: true });
+        samePairsChart.push({ ano: String(pair.year), faturamento: pair.cur, pairYear: pair.year, pairCount: pair.count, pairPct: pair.pct, isPairCur: true });
       });
 
       // Consolidated chart: ALL stores that existed in EACH period (including closed ones, excl CD)
@@ -1425,30 +1477,15 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
       // Merge MTD April data into momStoreRows for sorting
       // (done after computeMTD is available — patched below)
 
-      // MoM grouped bar chart data
-      const momChartAllStores = (() => {
-        // Stores present in all years (HIST_YEARS + CY) for each month
-        const storesInAllYears = stores2026.filter(name => {
-          const hStore = HISTORICAL[name];
-          if (!hStore) return false;
-          return momMonths.every(m =>
-            HIST_YEARS.every(y => hStore[String(y)]?.[String(m)]?.valor) &&
-            DATA.stores[name]?.[CYS]?.[m]
-          );
-        });
-
-        return momMonths.map(m => {
-          const entry = { month: MESES[m - 1] };
-          HIST_YEARS.forEach(year => {
-            entry[String(year)] = storesInAllYears.reduce((sum, name) => {
-              const hStore = HISTORICAL[name];
-              return sum + (hStore?.[String(year)]?.[String(m)]?.valor || 0);
-            }, 0);
-          });
-          // CY
-          entry[CYS] = storesInAllYears.reduce((sum, name) => {
-            return sum + (DATA.stores[name]?.[CYS]?.[m]?.valor || 0);
-          }, 0);
+      // MoM grouped bar chart data — filtro "Mesmas lojas (ano contra ano)":
+      // mesmo grupo do par anual atual (CY vs PY), mês a mês; mês parcial até o mesmo dia.
+      const momChartSamePair = (() => {
+        const months = []; for (let m = 1; m <= lastUpdateMonth; m++) months.push(m);
+        return months.map(m => {
+          const entry = { month: MESES[m - 1] + (m === lastUpdateMonth && isPartial ? ' MTD' : '') };
+          entry[PYS] = (latestPair ? latestPair.stores : []).reduce((t, n) => t + (pairDaily[n]?.prevByMonth[m] || 0), 0);
+          entry[CYS] = (latestPair ? latestPair.stores : []).reduce((t, n) => t + (pairDaily[n]?.curByMonth[m] || 0), 0);
+          if (m === lastUpdateMonth && isPartial) entry.isMTD = true;
           return entry;
         });
       })();
@@ -1483,16 +1520,6 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
           return entry;
         });
       };
-
-      // Count stores present in all years for the "Todas" filter label
-      const momAllYearsCount = stores2026.filter(name => {
-        const hStore = HISTORICAL[name];
-        if (!hStore) return false;
-        return momMonths.every(m =>
-          HIST_YEARS.every(y => hStore[String(y)]?.[String(m)]?.valor) &&
-          DATA.stores[name]?.[CYS]?.[m]
-        );
-      }).length;
 
       // MoM KPI cards - March comparable stores
       const lastMonth = momMonths[momMonths.length - 1]; // 3 = March
@@ -1894,7 +1921,7 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
         const buildYTDChartData = (storeFilter) => {
           let relevantStores;
           if (storeFilter === '__consolidated__') relevantStores = allStoreRows;
-          else if (!storeFilter) relevantStores = ytdStoreRows.filter(s => allYearsStores.find(r => r.name === s.name));
+          else if (!storeFilter) relevantStores = ytdStoreRows.filter(s => latestPairSet.has(s.name));
           else relevantStores = allStoreRows.filter(s => s.name === storeFilter);
 
           return {
@@ -1924,7 +1951,7 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
           let relevantStores;
           if (storeFilter === '__consolidated__') relevantStores = allMtdRows;
           else if (storeFilter === '__same__') relevantStores = allMtdRows.filter(s => _sameStoresSet.has(s.name));
-          else if (!storeFilter) relevantStores = mtdStoreRows.filter(s => allYearsStores.find(r => r.name === s.name));
+          else if (!storeFilter) relevantStores = mtdStoreRows.filter(s => latestPairSet.has(s.name));
           else relevantStores = allMtdRows.filter(s => s.name === storeFilter);
           return {
             fatAbr25: relevantStores.reduce((sum, s) => sum + (s.fatAbr25 || 0), 0),
@@ -2126,10 +2153,10 @@ window.CLIENT_DATA = [{"name":"Evandro da Cruz Silva","email":"evandrocruzsilva1
 
 return {
         storeRows, comparableStores, totalFat2026, totalFat2025, varTotal,
-        consolidatedChart, consolidatedAllChart, allYearsStores, storeChartData, storeNames2026,
+        consolidatedAllChart, sameYearPairs, latestPair, samePairsChart, storeChartData, storeNames2026,
         periodLabel, monthRange, partialMonth,
         // MoM data
-        momStoreRows, momChartAllStores, momChartConsolidated, momChartForStore, momAllYearsCount,
+        momStoreRows, momChartSamePair, momChartConsolidated, momChartForStore,
         momFatMar26, momFatMar25, momVarMar, momComparableMarStores, lastMonth,
         MESES_REF: MESES,
         // Summary rows (recalculated after override, includes closed stores)
@@ -2281,7 +2308,7 @@ return {
     const chartData = useMemo(() => {
       let base;
       if (chartStore === '__consolidated__') base = computed.consolidatedAllChart;
-      else if (!chartStore) base = computed.consolidatedChart;
+      else if (!chartStore) return computed.samePairsChart;
       else base = computed.storeChartData(chartStore);
 
       // Append spacer + YTD entries
@@ -2297,18 +2324,18 @@ return {
 
     const chartSubtitle = useMemo(() => {
       if (chartStore === '__consolidated__') return 'Consolidado — todas as lojas (VMPay + Simpliza; inclui CD e lojas fechadas no período)';
-      if (!chartStore) return `Todas as lojas presentes nos ${ALL_YEARS.length} anos (${computed.allYearsStores.length} lojas)`;
+      if (!chartStore) return 'Mesmas lojas (ano contra ano), sem o CD — cada par tem seu próprio grupo; barras de pares diferentes não são comparáveis';
       return chartStore;
     }, [chartStore, computed]);
 
     // KPI cards react to filter selection (YoY tab) — use YTD values
     const yoyKPI = useMemo(() => {
       const cd = chartData;
-      const fat26ytd = cd.find(d => d.ano === CYS + ' YTD')?.faturamento || 0;
-      const fat25ytd = cd.find(d => d.ano === PYS + ' YTD')?.faturamento || 0;
+      const fat26ytd = !chartStore ? (computed.latestPair?.cur || 0) : (cd.find(d => d.ano === CYS + ' YTD')?.faturamento || 0);
+      const fat25ytd = !chartStore ? (computed.latestPair?.prev || 0) : (cd.find(d => d.ano === PYS + ' YTD')?.faturamento || 0);
       const varYTD = fat25ytd > 0 ? ((fat26ytd / fat25ytd) - 1) * 100 : 0;
       const count = chartStore === '__consolidated__' ? computed.storeRows.length
-        : (!chartStore ? computed.allYearsStores.length : 1);
+        : (!chartStore ? (computed.latestPair?.count || 0) : 1);
       const total = computed.storeRows.length;
       return { fat26ytd, fat25ytd, varYTD, count, total };
     }, [chartData, chartStore, computed]);
@@ -2316,7 +2343,7 @@ return {
     const momChartData = useMemo(() => {
       let base;
       if (momChartStore === '__consolidated__') base = computed.momChartConsolidated;
-      else if (!momChartStore) base = computed.momChartAllStores;
+      else if (!momChartStore) return computed.momChartSamePair;
       else base = computed.momChartForStore(momChartStore);
 
       // Append spacer + MTD bars for April
@@ -2337,7 +2364,7 @@ return {
 
     const momChartSubtitle = useMemo(() => {
       if (momChartStore === '__consolidated__') return 'Consolidado — todas as lojas (VMPay + Simpliza; inclui CD e lojas fechadas no período)';
-      if (!momChartStore) return `Todas as lojas presentes nos ${ALL_YEARS.length} anos (${computed.momAllYearsCount} lojas)`;
+      if (!momChartStore) return `Mesmas lojas (ano contra ano), sem o CD — mesmo grupo do par anual ${CY} vs ${PY} (${computed.latestPair?.count || 0} lojas)`;
       return momChartStore;
     }, [momChartStore, computed]);
 
@@ -2565,7 +2592,7 @@ return {
                   <select value={chartStore} onChange={e => setChartStore(e.target.value)}
                     className="bg-slate-700 border border-slate-600 rounded-lg px-3 py-2 text-white text-sm w-full sm:w-auto sm:min-w-[260px]">
                     <option value="__consolidated__">Consolidado (todas as lojas)</option>
-                    <option value="">{`Só lojas presentes nos ${ALL_YEARS.length} anos (${ALL_YEARS[0]}–${CY})`}</option>
+                    <option value="">Mesmas lojas (ano contra ano)</option>
                     {computed.storeNames2026.filter(name => !CLOSED_STORES.has(name)).map(name => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </div>
@@ -2587,11 +2614,22 @@ return {
                         <LabelList content={({ x, y, width, index }) => {
                           if (index === 0 || !chartData[index - 1]) return null;
                           if (chartData[index].isSpacer || chartData[index - 1].isSpacer) return null;
-                          const cur = chartData[index].faturamento;
+                          const entry = chartData[index];
+                          // Filtro mesmas lojas: % e nº de lojas só dentro do par (nunca entre pares)
+                          if (entry.isPairCur) {
+                            if (entry.pairPct == null) return null;
+                            return (
+                              <text x={x + width / 2} y={y - 6} textAnchor="middle" fontSize={11} fill={entry.pairPct >= 0 ? '#22c55e' : '#ef4444'}>
+                                {entry.pairPct >= 0 ? '+' : ''}{entry.pairPct.toFixed(1)}% · {entry.pairCount} lj
+                              </text>
+                            );
+                          }
+                          if (entry.isPairPrev) return null;
+                          const cur = entry.faturamento;
                           const prev = chartData[index - 1].faturamento;
                           if (!prev || !cur) return null;
                           // Only show % between same-type bars (full→full or YTD→YTD)
-                          if (chartData[index].isYTD !== chartData[index - 1].isYTD) return null;
+                          if (entry.isYTD !== chartData[index - 1].isYTD) return null;
                           const pct = ((cur - prev) / prev) * 100;
                           return (
                             <text x={x + width / 2} y={y - 6} textAnchor="middle" fontSize={11} fill={pct >= 0 ? '#22c55e' : '#ef4444'}>
@@ -2827,7 +2865,7 @@ return {
                   <select value={momChartStore} onChange={e => setMomChartStore(e.target.value)}
                     className="bg-slate-700 border border-slate-600 rounded-lg px-3 py-2 text-white text-sm w-full sm:w-auto sm:min-w-[260px]">
                     <option value="__consolidated__">Consolidado (todas as lojas)</option>
-                    <option value="">{`Só lojas presentes nos ${ALL_YEARS.length} anos (${ALL_YEARS[0]}–${CY})`}</option>
+                    <option value="">Mesmas lojas (ano contra ano)</option>
                     {computed.storeNames2026.filter(name => !CLOSED_STORES.has(name)).map(name => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </div>
@@ -2854,7 +2892,7 @@ return {
                       {momChartData.some(d => d.isSpacer) && (
                         <ReferenceLine x=" " stroke="#94a3b8" strokeDasharray="6 4" strokeWidth={1.5} label={{ value: 'MTD →', position: 'top', fill: '#94a3b8', fontSize: 11 }} />
                       )}
-                      {ALL_YEARS.map((yr, yi) => (
+                      {(!momChartStore ? [PY, CY] : ALL_YEARS).map((yr, yi) => (
                         <Bar key={yr} dataKey={String(yr)} name={String(yr)} fill={YEAR_COLORS[yr]} radius={[4, 4, 0, 0]}>
                           {yi > 0 && (
                             <LabelList content={({ x, y, width, index }) => {
