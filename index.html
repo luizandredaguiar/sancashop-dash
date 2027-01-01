@@ -3828,9 +3828,14 @@ return {
                   if (mc) return mc[PYS + '-'+m] || mc[CYS + '-'+m];
                   return false;
                 });
-                // MTD = next month after last full month
-                const nextMonth = fullMonths.length > 0 ? String(parseInt(fullMonths[fullMonths.length - 1]) + 1).padStart(2, '0') : ((DATA.lastUpdate || '').substring(5, 7) || '01');
-                const hasAprilMTD = true; // Always show MTD column
+                // MTD = mês parcial corrente (o seguinte ao último mês cheio).
+                // Sem mês parcial (ex.: 31/12, dezembro já cheio) NÃO há coluna MTD:
+                // nextMonth viraria 13 e os gráficos exibiam uma coluna zerada
+                // "undefined MTD" buscando 'AAAA-13'. Mesmo critério da aba Mensal
+                // (computeMTD.isPartialMonth), com teto em dezembro.
+                const nextMonthNum = fullMonths.length > 0 ? parseInt(fullMonths[fullMonths.length - 1]) + 1 : (parseInt((DATA.lastUpdate || '').substring(5, 7), 10) || 1);
+                const nextMonth = String(nextMonthNum).padStart(2, '0');
+                const hasPartialMTD = nextMonthNum >= 1 && nextMonthNum <= 12 && !!computed.computeMTD?.isPartialMonth;
 
                 // ── Top 6 categories by total revenue (PY+CY) ──
                 const catTotals = {};
@@ -3892,7 +3897,8 @@ return {
                     }
                     data.push(row);
                   });
-                  // Always add spacer + MTD for next month (even with 0 values)
+                  // Spacer + MTD só com mês parcial (sem ele, ex. 31/12, dezembro cheio já é a última barra)
+                  if (!hasPartialMTD) return data;
                   data.push({ month: ' ', isSpacer: true });
                   // MTD: use real first-N-days data from mtdCategories (pre-computed in build pipeline)
                   // mtdCategories only includes transactions from days 1..mtdDayMax for both PY and CY
@@ -3964,6 +3970,7 @@ return {
                       }
                       data.push({ month: MESES[parseInt(m)-1], [PYS]: v25, [CYS]: v26 });
                     });
+                    if (!hasPartialMTD) return data;
                     data.push({ month: ' ', isSpacer: true });
                     let v25a, v26a;
                     if (isUntrustedCashless || !isCardSelected) {
@@ -3990,6 +3997,7 @@ return {
                         [CYS]: valOf((ddMonthlyForStore || {})[CYS + '-'+m] || 0, ddScopeExtra.vendas[CYS + '-'+m] || 0),
                       });
                     });
+                    if (!hasPartialMTD) return dataD;
                     dataD.push({ month: ' ', isSpacer: true });
                     dataD.push({
                       month: MESES[parseInt(nextMonth)-1] + ' MTD',
@@ -4008,7 +4016,8 @@ return {
                     const v26 = src[CYS + '-'+m]?.[metricKey] || 0;
                     data.push({ month: MESES[parseInt(m)-1], [PYS]: v25, [CYS]: v26 });
                   });
-                  // Always add spacer + MTD for next month
+                  // Spacer + MTD só com mês parcial
+                  if (!hasPartialMTD) return data;
                   data.push({ month: ' ', isSpacer: true });
                   const mtdSrc = isRegisteredClientSelected ? clientMtdMetrics : isCardSelected ? selectedCardScope?.mtdMetrics : selData.mtdMetrics || src;
                   const v25a = mtdSrc?.[PYS + '-'+nextMonth]?.[metricKey] || 0;
@@ -4433,7 +4442,8 @@ return {
                       }
                       data.push(row);
                     });
-                    // Spacer + MTD (use mtdPayments for first-N-days data, not full month)
+                    // Spacer + MTD (use mtdPayments for first-N-days data, not full month), só com mês parcial
+                    if (!hasPartialMTD) return data;
                     data.push({ month: ' ', isSpacer: true });
                     const mtdPaySrc = (() => {
                       if (isRegisteredClientSelected && clientMtdPayments) return clientMtdPayments;
