@@ -2633,6 +2633,230 @@ return {
       return dailySortDir === 'asc' ? va - vb : vb - va;
     }) : [];
 
+    // ===== EXPORTAÇÃO EXCEL A PARTIR DOS DADOS (não do texto da tela) =====
+    // Células tipadas: money/ticket = número com formato de moeda; int = número
+    // inteiro (1507, nunca "1.507"/1,507); pct = fração com formato percentual;
+    // pp = pontos percentuais; dec = número decimal.
+    const XL_FMT = { money: '"R$" #,##0.00', int: '#,##0', pct: '0.0%', pp: '0.00" p.p."', dec: '#,##0.00', dec1: '#,##0.0' };
+    const xlCell = (v, kind) => {
+      if (v === null || v === undefined || (typeof v === 'number' && !isFinite(v))) return null;
+      if (!kind || kind === 'text') return String(v);
+      const n = Number(v);
+      if (!isFinite(n)) return null;
+      const xv = kind === 'pct' ? n / 100 : kind === 'int' ? Math.round(n) : kind === 'money' ? Math.round(n * 100) / 100 : n;
+      return { v: xv, t: 'n', z: XL_FMT[kind] || '#,##0.00' };
+    };
+    const xlSheet = (rows) => XLSX.utils.aoa_to_sheet(rows.map(r => r.map(c => Array.isArray(c) ? xlCell(c[0], c[1]) : xlCell(c, 'text'))));
+    const xlVar = (prev, cur) => (prev > 0 && cur != null) ? ((cur / prev) - 1) * 100 : null;
+    const buildExcelSheets = (tab) => {
+      const sheets = [];
+      const push = (name, rows) => { if (rows && rows.length > 1) sheets.push({ name: name.substring(0, 31), rows }); };
+      if (tab === 'yoy') {
+        const pair = pairFor('yoy', 'tabela');
+        const head = ['Loja', pair.closed ? String(pair.prev) : pair.prev + ' YTD', pair.closed ? String(pair.cur) : pair.cur + ' YTD', pair.closed ? 'Var' : 'Var YTD', 'Ticket ' + String(pair.cur).slice(2), 'Var Ticket', 'Vendas ' + String(pair.cur).slice(2), 'Var Vendas'];
+        const rows = [head];
+        const summaries = pair.closed
+          ? [['Consolidado (todas as lojas)', null], [sameLabelForPair(pair), sameSetForPair(pair)]].map(([name, names]) => {
+              const t = closedPairTotals(pair, names);
+              return [name, [t.fatPrev, 'money'], [t.fatCur, 'money'], [t.varPct, 'pct'], [t.ticketCur, 'money'], [xlVar(t.ticketPrev, t.ticketCur), 'pct'], [t.vendasCur, 'int'], [xlVar(t.vendasPrev, t.vendasCur), 'pct']];
+            })
+          : [computed.yoySummaryAll, computed.yoySummarySame].map(s => {
+              const isAll = s.name.includes('todas');
+              const ytdRow = isAll ? computed.computeYTD.allStoreRows : computed.computeYTD.ytdStoreRows.filter(r => _sameStoresSet.has(r.name));
+              const ytdPrev = ytdRow.reduce((sum, r) => sum + (r.fat2025ytd || 0), 0);
+              const ytdCur = ytdRow.reduce((sum, r) => sum + (r.fat2026ytd || 0), 0);
+              return [s.name, [ytdPrev, 'money'], [ytdCur, 'money'], [xlVar(ytdPrev, ytdCur), 'pct'], [s.ticket2026, 'money'], [s.varTicketYoY, 'pct'], [s.vendas2026, 'int'], [s.varVendasYoY, 'pct']];
+            });
+        summaries.forEach(r => rows.push(r));
+        const storeRows = pair.closed ? closedPairRows(pair) : sortedStores;
+        storeRows.forEach(s => {
+          const ytdRow = pair.closed ? s : computed.computeYTD.ytdStoreRows.find(r => r.name === s.name);
+          rows.push([s.name, [ytdRow?.fat2025ytd, 'money'], [ytdRow?.fat2026ytd, 'money'], [ytdRow?.varYTD, 'pct'], [s.ticket2026, 'money'], [s.varTicketYoY, 'pct'], [s.vendas2026, 'int'], [s.varVendasYoY, 'pct']]);
+        });
+        push('Comparativo por Loja', rows);
+        const bridge = computed.growthBridge || [];
+        if (bridge.length) push('Ponte de Crescimento', [
+          ['Par de Anos', 'Consol. N-1', 'Consol. N', 'Cresc.', 'SSS (lj)', 'ΔSSS R$', 'ΔSSS p.p.', '+Novas (lj)', '+Novas R$', '+Novas p.p.', '−Fech. (lj)', '−Fech. R$', '−Fech. p.p.'],
+          ...bridge.map(p => [p.label, [p.cN1, 'money'], [p.cN, 'money'], [p.growPct, 'pct'], [p.sssCount, 'int'], [p.dSss, 'money'], [p.cN1 > 0 ? p.dSss / p.cN1 * 100 : null, 'pp'], [p.newCount, 'int'], [p.newRev, 'money'], [p.cN1 > 0 ? p.newRev / p.cN1 * 100 : null, 'pp'], [p.closedCount, 'int'], [-p.closedRev, 'money'], [p.cN1 > 0 ? -p.closedRev / p.cN1 * 100 : null, 'pp']])
+        ]);
+      } else if (tab === 'mom') {
+        const pair = momTablePair;
+        const cols = momTableColumnsPair;
+        const head = ['Loja'];
+        cols.forEach(c => { head.push(c.fatLabel); head.push('Var ' + String(pair.prev).slice(2) + '→' + String(pair.cur).slice(2)); });
+        const mkRow = (row) => {
+          const out = [row.name];
+          cols.forEach(c => {
+            const fat = c.kind === 'mtd' ? (row.fatMTD26 || 0) : (row.monthData?.[c.month]?.fat26 || 0);
+            const varV = c.kind === 'mtd' ? (row.varMTD ?? null) : (row.monthData?.[c.month]?.var2526 ?? null);
+            out.push([fat, 'money']); out.push([varV, 'pct']);
+          });
+          return out;
+        };
+        push('Comparativo Mensal', [head, ...momTableSummariesPair.map(mkRow), ...momTableRowsPair.map(mkRow)]);
+        const pontePair = pairFor('mom', 'ponte');
+        const momBridge = pontePair.closed ? (computed.growthBridgeMomByPair?.[pontePair.id] || []) : (computed.growthBridgeMom || []);
+        if (momBridge.length) push('Ponte Mensal', [
+          ['Mês', 'Consol. N-1', 'Consol. N', 'Cresc.', 'SSS (lj)', 'ΔSSS R$', 'ΔSSS p.p.', '+Novas (lj)', '+Novas R$', '+Novas p.p.', '−Fech. (lj)', '−Fech. R$', '−Fech. p.p.'],
+          ...momBridge.map(p => [p.label || p.month || '', [p.cN1, 'money'], [p.cN, 'money'], [p.growPct, 'pct'], [p.sssCount, 'int'], [p.dSss, 'money'], [p.cN1 > 0 ? p.dSss / p.cN1 * 100 : null, 'pp'], [p.newCount, 'int'], [p.newRev, 'money'], [p.cN1 > 0 ? p.newRev / p.cN1 * 100 : null, 'pp'], [p.closedCount, 'int'], [-p.closedRev, 'money'], [p.cN1 > 0 ? -p.closedRev / p.cN1 * 100 : null, 'pp']])
+        ]);
+      } else if (tab === 'daily') {
+        const pair = dailyMediaPair;
+        const rows = [['Mês', 'Tipo', 'Fat. Médio ' + pair.prev, 'Fat. Médio ' + pair.cur, 'Var %', 'Vendas Médio ' + pair.prev, 'Vendas Médio ' + pair.cur, 'Var %', 'Ticket ' + pair.prev, 'Ticket ' + pair.cur, 'Var %']];
+        dailyMediaMonths.forEach(month => {
+          const mPrev = dailyMediaMetricsPrev[month] || {};
+          const mCur = dailyMediaMetricsCur[month] || {};
+          [['util', 'Dias Úteis'], ['fds', 'Fins de Semana'], ['feriado', 'Feriados']].forEach(([key, label]) => {
+            const a = mPrev[key] || { avgFat: 0, avgVendas: 0, avgTicket: 0 };
+            const b = mCur[key] || { avgFat: 0, avgVendas: 0, avgTicket: 0 };
+            rows.push([MESES[month - 1], label, [a.avgFat || null, 'money'], [b.avgFat || null, 'money'], [xlVar(a.avgFat, b.avgFat), 'pct'], [a.avgVendas ? Math.round(a.avgVendas) : null, 'int'], [b.avgVendas ? Math.round(b.avgVendas) : null, 'int'], [xlVar(a.avgVendas, b.avgVendas), 'pct'], [a.avgTicket || null, 'money'], [b.avgTicket || null, 'money'], [xlVar(a.avgTicket, b.avgTicket), 'pct']]);
+          });
+        });
+        push('Média por Tipo de Dia', rows);
+        const tp = dailyTablePair;
+        push('Médio Diário por Loja', [
+          ['Loja', 'Fat. Médio Dia Útil ' + tp.cur, 'Var DU', 'Fat. Médio FDS ' + tp.cur, 'Var FDS', 'Fat. Médio Feriado ' + tp.cur, 'Var Feriado'],
+          ...dailyTableRowsPair.map(s => [s.name, [s.fatDU26 || null, 'money'], [s.varDU, 'pct'], [s.fatFDS26 || null, 'money'], [s.varFDS, 'pct'], [s.fatFer26 || null, 'money'], [s.varFer, 'pct']])
+        ]);
+      } else if (tab === 'trends') {
+        // Séries diárias dos 4 gráficos, cada uma no par do seu seletor
+        const storeKey = trendStore;
+        const isSame = storeKey === '__same__';
+        const seriesFor = (pair) => {
+          const td = computeTrendsFromDailyData(storeKey, isSame, pair, isSame ? sameSetForPair(pair) : null);
+          const maxDayCur = td.daily2026.length > 0 ? dayOfYear(td.daily2026[td.daily2026.length - 1].date) : 365;
+          const prev = pair.closed ? td.daily2025 : td.daily2025.filter(d => dayOfYear(d.date) <= maxDayCur);
+          const mapPrev = {}, mapCur = {};
+          prev.forEach(d => { mapPrev[dayOfYear(d.date)] = d; });
+          td.daily2026.forEach(d => { mapCur[dayOfYear(d.date)] = d; });
+          const days = [...new Set([...Object.keys(mapPrev), ...Object.keys(mapCur)].map(Number))].sort((a, b) => a - b);
+          const itemsData = window.STORE_ANALYTICS?.itemsTx?.[storeKey];
+          const sameItems = window.STORE_ANALYTICS?.itemsTxSameByPair?.[pair.id];
+          const iptPrevRaw = isSame ? (sameItems?.dailyPrev || []) : (itemsData?.['daily' + pair.prev] || []);
+          const iptCurRaw = isSame ? (sameItems?.dailyCur || []) : (itemsData?.['daily' + pair.cur] || []);
+          const ma = (arr) => { const out = {}; arr.forEach(([day, val], i) => { const w = arr.slice(Math.max(0, i - 6), i + 1); out[day] = Math.round((w.reduce((s, x) => s + x[1], 0) / w.length) * 100) / 100; }); return out; };
+          const maxIptCur = iptCurRaw.length ? Math.max(...iptCurRaw.map(d => d[0])) : maxDayCur;
+          const iptPrev = ma(pair.closed ? iptPrevRaw : iptPrevRaw.filter(([day]) => day <= maxIptCur));
+          const iptCur = ma(iptCurRaw);
+          return { days, mapPrev, mapCur, iptPrev, iptCur };
+        };
+        const mk = (item, title, getPrev, getCur, kind) => {
+          const pair = pairFor('trends', item);
+          const s = seriesFor(pair);
+          push(title, [['Dia do ano', String(pair.prev), String(pair.cur)], ...s.days.map(day => [[day, 'int'], [getPrev(s, day), kind], [getCur(s, day), kind]])]);
+        };
+        mk('receita', 'Receita Diária MA7', (s, d) => s.mapPrev[d]?.maFat, (s, d) => s.mapCur[d]?.maFat, 'money');
+        mk('ticket', 'Ticket Médio MA7', (s, d) => s.mapPrev[d]?.maTicket, (s, d) => s.mapCur[d]?.maTicket, 'money');
+        mk('transacoes', 'Transações por Dia MA7', (s, d) => s.mapPrev[d]?.maVendas, (s, d) => s.mapCur[d]?.maVendas, 'dec1');
+        mk('itens', 'Itens por Transação MA7', (s, d) => s.iptPrev[d], (s, d) => s.iptCur[d], 'dec');
+      } else if (tab === 'clients') {
+        const storeKey = clientStore;
+        const clientsForPair = (pair) => SA.clientsByPair?.[pair.id]?.clients?.[storeKey] || null;
+        const emptyBlock = { metricsCur: {}, metricsPrev: {}, freqCur: {}, freqPrev: {}, top20Cur: [], storesCur: [], storesPrev: [] };
+        const topPair = pairFor('clients');
+        const cdTop = clientsForPair(topPair) || emptyBlock;
+        const revData = computeRevenueFromDailyData(storeKey, storeKey === '__same__', DATA.lastUpdate, topPair,
+          storeKey === '__same__' ? new Set(SA.clientsByPair?.[topPair.id]?.sameStores || []) : null);
+        push('KPIs Clientes', [
+          ['Métrica', String(topPair.prev), String(topPair.cur), 'Var %'],
+          ['Clientes Únicos', [cdTop.metricsPrev?.uniqueClients, 'int'], [cdTop.metricsCur?.uniqueClients, 'int'], [xlVar(cdTop.metricsPrev?.uniqueClients, cdTop.metricsCur?.uniqueClients), 'pct']],
+          ['Transações', [cdTop.metricsPrev?.totalTx, 'int'], [cdTop.metricsCur?.totalTx, 'int'], [xlVar(cdTop.metricsPrev?.totalTx, cdTop.metricsCur?.totalTx), 'pct']],
+          ['Tx / Cliente', [cdTop.metricsPrev?.txPerClient, 'dec'], [cdTop.metricsCur?.txPerClient, 'dec'], [xlVar(cdTop.metricsPrev?.txPerClient, cdTop.metricsCur?.txPerClient), 'pct']],
+          ['Receita', [revData.rev2025, 'money'], [revData.rev2026, 'money'], [xlVar(revData.rev2025, revData.rev2026), 'pct']],
+          ['Pareto (Top 20%)', [cdTop.metricsPrev?.paretoRatio, 'pct'], [cdTop.metricsCur?.paretoRatio, 'pct'], null]
+        ]);
+        const freqPair = pairFor('clients', 'frequencia');
+        const cdFreq = clientsForPair(freqPair) || emptyBlock;
+        push('Frequência de Compra', [
+          ['Transações por cliente', String(freqPair.prev), String(freqPair.cur)],
+          ...['1', '2-3', '4-5', '6-10', '11-20', '21-50', '51+'].map(b => [b, [cdFreq.freqPrev?.[b] ?? 0, 'int'], [cdFreq.freqCur?.[b] ?? 0, 'int']])
+        ]);
+        const top20Pair = pairFor('clients', 'top20');
+        const cdTop20 = clientsForPair(top20Pair) || emptyBlock;
+        push('Top 20 Clientes ' + top20Pair.cur, [
+          ['#', 'Cartão', 'Valor', 'Transações'],
+          ...(cdTop20.top20Cur || []).slice(0, 20).map((c, i) => [[i + 1, 'int'], c.card, [c.valor, 'money'], [c.tx, 'int']])
+        ]);
+        const concPair = pairFor('clients', 'concentracao');
+        const cdConc = clientsForPair(concPair) || emptyBlock;
+        if ((storeKey === '__all__' || storeKey === '__same__') && cdConc.storesCur) push('Concentração por Loja', [
+          ['Loja', 'Clientes ' + concPair.prev, 'Clientes ' + concPair.cur, 'Var %', 'Tx/Cli ' + concPair.prev, 'Tx/Cli ' + concPair.cur, 'Pareto ' + concPair.prev, 'Pareto ' + concPair.cur],
+          ...cdConc.storesCur.map(sCur => {
+            const sPrev = cdConc.storesPrev?.find(x => x.store === sCur.store);
+            return [sCur.store, [sPrev?.uniqueClients, 'int'], [sCur.uniqueClients, 'int'], [xlVar(sPrev?.uniqueClients, sCur.uniqueClients), 'pct'], [sPrev?.txPerClient, 'dec1'], [sCur.txPerClient, 'dec1'], [sPrev?.paretoRatio, 'pct'], [sCur.paretoRatio, 'pct']];
+          })
+        ]);
+      } else if (tab === 'mix') {
+        const selData = mixStore === '__all__' ? PM.__all__ : (PM.byStore?.[mixStore] || {});
+        const prodPair = pairFor('mix', 'produtos');
+        const prods = (selData['topProducts' + prodPair.cur] || []).slice(0, 20);
+        push('Top Produtos ' + prodPair.cur, [
+          ['#', 'Produto', 'Receita', 'Qtd'],
+          ...prods.map((p, i) => [[i + 1, 'int'], p.name, [p.revenue, 'money'], [p.qty, 'int']])
+        ]);
+        const catPair = pairFor('mix', 'categorias');
+        const mc = selData.monthlyCategories || {};
+        const cats = [...new Set(Object.values(mc).flatMap(m => Object.keys(m || {})))];
+        if (cats.length) {
+          const rows = [['Mês', 'Ano', ...cats]];
+          [catPair.prev, catPair.cur].forEach(y => {
+            for (let m = 1; m <= 12; m++) {
+              const entry = mc[y + '-' + String(m).padStart(2, '0')] || {};
+              rows.push([MESES[m - 1], [y, 'int'], ...cats.map(c => [entry[c]?.revenue ?? entry[c] ?? null, 'money'])]);
+            }
+          });
+          push('Mix de Categorias', rows);
+        }
+        const payPair = pairFor('mix', 'pagamentos');
+        const mp = selData.monthlyPayments || {};
+        const payTypes = [...new Set(Object.values(mp).flatMap(m => Object.keys(m || {})))];
+        if (payTypes.length) {
+          const rows = [['Mês', 'Ano', ...payTypes]];
+          [payPair.prev, payPair.cur].forEach(y => {
+            for (let m = 1; m <= 12; m++) {
+              const entry = mp[y + '-' + String(m).padStart(2, '0')] || {};
+              rows.push([MESES[m - 1], [y, 'int'], ...payTypes.map(pt => [entry[pt] ?? null, 'money'])]);
+            }
+          });
+          push('Mix de Pagamentos', rows);
+        }
+        const hmPair = pairFor('mix', 'heatmap');
+        [hmPair.cur, ...(hmPair.closed ? [hmPair.prev] : [])].forEach(y => {
+          const hm = selData['heatmap' + y];
+          if (!hm || !hm.length) return;
+          const dowLabels = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+          const dowOrder = [1, 2, 3, 4, 5, 6, 0];
+          let total = 0; hm.forEach(row => (row || []).forEach(v => { total += v; }));
+          const rows = [['Mapa de Calor ' + y + ' — não inclui Fashion Mall'], ['Dia', '0-4h', ...Array.from({ length: 19 }, (_, i) => (i + 5) + 'h')]];
+          dowOrder.forEach((dayIdx, ri) => {
+            const row = hm[dayIdx] || [];
+            const agg04 = row.slice(0, 5).reduce((s, v) => s + (v || 0), 0);
+            rows.push([dowLabels[ri], [total > 0 ? agg04 / total * 100 : null, 'pct'], ...Array.from({ length: 19 }, (_, i) => [total > 0 ? (row[i + 5] || 0) / total * 100 : null, 'pct'])]);
+          });
+          push('Mapa de Calor ' + y, rows);
+        });
+      }
+      return sheets;
+    };
+    const exportExcelFromData = () => {
+      const pairTabs = ['yoy', 'mom', 'daily', 'trends', 'clients', 'mix'];
+      if (!pairTabs.includes(activeTab)) {
+        // Abas fora do filtro de anos: mantém exportação das tabelas visíveis
+        const tables = document.querySelectorAll('#tab-content table');
+        if (!tables.length) { alert('Nenhuma tabela nesta aba'); return; }
+        const wb = XLSX.utils.book_new();
+        tables.forEach((t, i) => XLSX.utils.book_append_sheet(wb, XLSX.utils.table_to_sheet(t), (i === 0 ? activeTab : activeTab + '_' + (i + 1)).substring(0, 31)));
+        XLSX.writeFile(wb, 'sanca-' + activeTab + '-' + new Date().toISOString().split('T')[0] + '.xlsx');
+        return;
+      }
+      const sheets = buildExcelSheets(activeTab);
+      if (!sheets.length) { alert('Sem dados para exportar nesta aba'); return; }
+      const wb = XLSX.utils.book_new();
+      const pair = pairFor(activeTab);
+      sheets.forEach(s => XLSX.utils.book_append_sheet(wb, xlSheet(s.rows), s.name));
+      XLSX.writeFile(wb, 'sanca-' + activeTab + '-' + pair.cur + 'x' + pair.prev + '-' + new Date().toISOString().split('T')[0] + '.xlsx');
+    };
+
     return (
       <div className="min-h-screen bg-slate-900 text-white">
         {/* Header */}
@@ -2745,18 +2969,7 @@ return {
               PDF
             </button>
             <button
-              onClick={() => {
-                const tables = document.querySelectorAll('#tab-content table');
-                if (!tables.length) { alert('Nenhuma tabela nesta aba'); return; }
-                const wb = XLSX.utils.book_new();
-                tables.forEach((t, i) => {
-                  const ws = XLSX.utils.table_to_sheet(t);
-                  const pairSuffix = ['yoy','mom','daily','trends','clients','mix'].includes(activeTab) ? `_${pairFor(activeTab).cur}x${pairFor(activeTab).prev}` : '';
-                  const name = i === 0 ? `${activeTab}${pairSuffix}` : `${activeTab}${pairSuffix}_${i+1}`;
-                  XLSX.utils.book_append_sheet(wb, ws, name.substring(0,31));
-                });
-                XLSX.writeFile(wb, `sanca-${activeTab}${['yoy','mom','daily','trends','clients','mix'].includes(activeTab) ? '-' + pairFor(activeTab).cur + 'x' + pairFor(activeTab).prev : ''}-${new Date().toISOString().split('T')[0]}.xlsx`);
-              }}
+              onClick={exportExcelFromData}
               className="flex items-center gap-1 px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 text-slate-200 rounded transition-colors"
             >
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 4h16v16H4z"/><path d="M4 12h16"/><path d="M12 4v16"/></svg>
@@ -2784,13 +2997,13 @@ return {
                 return (
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
                 <MetricCard
-                  title={closed ? `Fat. ${pair.cur} (ano cheio)` : `Fat. YTD ${CY}`}
+                  title={closed ? `Fat. ${pair.cur} (ano cheio)` : `Fat. YTD ${pair.cur}`}
                   value={formatK(fatCur)}
                   icon="📊"
                   color="green"
                 />
                 <MetricCard
-                  title={closed ? `Fat. ${pair.prev} (ano cheio)` : `Fat. YTD ${PY}`}
+                  title={closed ? `Fat. ${pair.prev} (ano cheio)` : `Fat. YTD ${pair.prev}`}
                   value={formatK(fatPrev)}
                   subtitle={closed ? (chartStore === '__consolidated__' ? 'Consolidado — todas as lojas' : !chartStore ? sameLabelForPair(pair) : chartStore) : chartSubtitle}
                   icon="📊"
@@ -2887,8 +3100,8 @@ return {
                     <thead>
                       <tr className="border-b border-slate-700">
                         <SortHeader col="name" label="Loja" />
-                        <SortHeader col="fat2025ytd" label={pairFor('yoy', 'tabela').closed ? `${pairFor('yoy', 'tabela').prev}` : `${PYS} YTD`} align="right" />
-                        <SortHeader col="fat2026ytd" label={pairFor('yoy', 'tabela').closed ? `${pairFor('yoy', 'tabela').cur}` : `${CYS} YTD`} align="right" />
+                        <SortHeader col="fat2025ytd" label={pairFor('yoy', 'tabela').closed ? `${pairFor('yoy', 'tabela').prev}` : `${pairFor('yoy', 'tabela').prev} YTD`} align="right" />
+                        <SortHeader col="fat2026ytd" label={pairFor('yoy', 'tabela').closed ? `${pairFor('yoy', 'tabela').cur}` : `${pairFor('yoy', 'tabela').cur} YTD`} align="right" />
                         <SortHeader col="varYTD" label={pairFor('yoy', 'tabela').closed ? 'Var' : 'Var YTD'} align="right" />
                         <SortHeader col="ticket2026" label={`Ticket ${String(pairFor('yoy', 'tabela').cur).slice(2)}`} align="right" />
                         <SortHeader col="varTicketYoY" label={`Var ${String(pairFor('yoy', 'tabela').prev).slice(2)}→${String(pairFor('yoy', 'tabela').cur).slice(2)}`} align="right" />
@@ -3093,14 +3306,14 @@ return {
                 return (
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
                 <MetricCard
-                  title={dec ? `Fat. Dez/${pair.cur}` : `Fat. ${CY} MTD`}
+                  title={dec ? `Fat. Dez/${pair.cur}` : `Fat. ${pair.cur} MTD`}
                   value={formatK(fatCur)}
                   subtitle={dec ? 'Dezembro (ano cheio)' : (momKPI.monthName || MESES[computed.lastMonth - 1])}
                   icon="📊"
                   color="green"
                 />
                 <MetricCard
-                  title={dec ? `Fat. Dez/${pair.prev}` : `Fat. ${PY} MTD`}
+                  title={dec ? `Fat. Dez/${pair.prev}` : `Fat. ${pair.prev} MTD`}
                   value={formatK(fatPrev)}
                   subtitle={dec ? (momChartStore === '__consolidated__' ? 'Consolidado — todas as lojas' : !momChartStore ? sameLabelForPair(pair) : momChartStore) : momChartSubtitle}
                   icon="📊"
@@ -4692,11 +4905,54 @@ return {
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
                     <div>
                       <h3 className="text-white font-semibold text-base">Mapa de Calor — Faturamento por Horário e Dia</h3>
-                      <p className="text-slate-400 text-sm">Distribuição percentual da receita {year} — {filterLabel}</p>
+                      <p className="text-slate-400 text-sm">Distribuição percentual da receita {year} — {filterLabel} — não inclui Fashion Mall</p>
                     </div>
                     {showSelector && renderPairSelect('mix', 'heatmap')}
                   </div>
-
+                  <div className="overflow-x-auto">
+                    <table style={{borderCollapse:'collapse',width:'100%',fontSize:11}}>
+                      <thead>
+                        <tr>
+                          <th style={{padding:'4px 6px',textAlign:'left',color:'#94a3b8',fontWeight:600,fontSize:10}}></th>
+                          <th style={{padding:'4px 4px',textAlign:'center',color:'#94a3b8',fontWeight:500,fontSize:10,minWidth:36}}>0-4h</th>
+                          {Array.from({length:19}, (_,i) => i+5).map(h => (
+                            <th key={h} style={{padding:'4px 4px',textAlign:'center',color:'#94a3b8',fontWeight:500,fontSize:10,minWidth:36}}>{h}h</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {[1,2,3,4,5,6,0].map((dayIdx, ri) => {
+                          const dowLabels = ['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'];
+                          return (
+                          <tr key={ri}>
+                            <td style={{padding:'4px 6px',color:'#cbd5e1',fontWeight:600,fontSize:11,whiteSpace:'nowrap'}}>{dowLabels[ri]}</td>
+                            {(() => {
+                              const agg = agg04(dayIdx);
+                              const pct = total > 0 ? (agg / total * 100) : 0;
+                              return (
+                                <td key="agg" title={`${dowLabels[ri]} 0-4h: ${pct.toFixed(1)}%`}
+                                  style={{padding:'3px',textAlign:'center',backgroundColor:cellColor(agg),color: max > 0 && agg/max > 0.5 ? '#fff' : '#94a3b8',borderRadius:3,fontSize:9,cursor:'default',border:'1px solid #1e293b'}}>
+                                  {pct >= 0.1 ? pct.toFixed(1)+'%' : ''}
+                                </td>
+                              );
+                            })()}
+                            {Array.from({length:19}, (_,i) => i+5).map(h => {
+                              const val = (hmData[dayIdx] || [])[h] || 0;
+                              const pct = total > 0 ? (val / total * 100) : 0;
+                              return (
+                                <td key={h} title={`${dowLabels[ri]} ${h}h: ${pct.toFixed(2)}%`}
+                                  style={{padding:'3px',textAlign:'center',backgroundColor:cellColor(val),color: max > 0 && val/max > 0.5 ? '#fff' : '#94a3b8',borderRadius:3,fontSize:9,cursor:'default',border:'1px solid #1e293b'}}>
+                                  {pct >= 0.1 ? pct.toFixed(1)+'%' : ''}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p className="text-slate-500 text-xs mt-2">Nota: não inclui Fashion Mall.</p>
                 </Card>
                     );
                   };
@@ -4828,9 +5084,12 @@ return {
                           })()}
                         </p>
                       </div>
-                      <div className="flex gap-1 mt-2 sm:mt-0 bg-slate-700/50 rounded-lg p-1 shrink-0">
+                      <div className="flex items-center gap-2 mt-2 sm:mt-0 shrink-0">
+                      {renderPairSelect('mix', 'pagamentos')}
+                      <div className="flex gap-1 bg-slate-700/50 rounded-lg p-1 shrink-0">
                         <button onClick={() => setPayView('absolute')} className={`px-2 sm:px-3 py-1.5 rounded text-xs font-medium transition-colors ${payView === 'absolute' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}>Absoluto</button>
                         <button onClick={() => setPayView('percent')} className={`px-2 sm:px-3 py-1.5 rounded text-xs font-medium transition-colors ${payView === 'percent' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}>Percentual</button>
+                      </div>
                       </div>
                     </div>
                     <div style={{width:'100%'}}>
@@ -4862,19 +5121,19 @@ return {
                                   {useTwoCols ? (
                                     <div style={{display:'flex',gap:10}}>
                                       <div style={{minWidth:0}}>
-                                        <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1,opacity:0.7}}>{PY}: {fmtVal(total25)}</p>
+                                        <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1,opacity:0.7}}>{pairPay.prev}: {fmtVal(total25)}</p>
                                         {renderItems(items25, '_25', 0.7)}
                                       </div>
                                       <div style={{minWidth:0}}>
-                                        <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1}}>{CY}: {fmtVal(total26)}</p>
+                                        <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1}}>{pairPay.cur}: {fmtVal(total26)}</p>
                                         {renderItems(items26, '_26')}
                                       </div>
                                     </div>
                                   ) : (
                                     <div>
-                                      {items25.length > 0 && <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1,opacity:0.7}}>{PY}: {fmtVal(total25)}</p>}
+                                      {items25.length > 0 && <p style={{color:'#94a3b8',fontWeight:600,marginBottom:1,opacity:0.7}}>{pairPay.prev}: {fmtVal(total25)}</p>}
                                       {renderItems(items25, '_25', 0.7)}
-                                      {items26.length > 0 && <p style={{color:'#94a3b8',fontWeight:600,marginTop:2,marginBottom:1}}>{CY}: {fmtVal(total26)}</p>}
+                                      {items26.length > 0 && <p style={{color:'#94a3b8',fontWeight:600,marginTop:2,marginBottom:1}}>{pairPay.cur}: {fmtVal(total26)}</p>}
                                       {renderItems(items26, '_26')}
                                     </div>
                                   )}
@@ -4892,8 +5151,8 @@ return {
                         </BarChart>
                       </ResponsiveContainer>
                       <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 mt-2 text-xs text-slate-400">
-                        <span className="flex items-center gap-1"><span style={{display:'inline-block',width:12,height:12,backgroundColor:'#3b82f6',opacity:0.55,borderRadius:2}}></span> {PY}</span>
-                        <span className="flex items-center gap-1"><span style={{display:'inline-block',width:12,height:12,backgroundColor:'#3b82f6',opacity:1,borderRadius:2}}></span> {CY}</span>
+                        <span className="flex items-center gap-1"><span style={{display:'inline-block',width:12,height:12,backgroundColor:'#3b82f6',opacity:0.55,borderRadius:2}}></span> {pairPay.prev}</span>
+                        <span className="flex items-center gap-1"><span style={{display:'inline-block',width:12,height:12,backgroundColor:'#3b82f6',opacity:1,borderRadius:2}}></span> {pairPay.cur}</span>
                         <span>|</span>
                         {payTypes.map(pt => (
                           <span key={pt} className="flex items-center gap-1">
